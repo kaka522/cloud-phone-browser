@@ -7,8 +7,10 @@ import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.net.http.SslError;
 import android.os.Bundle;
 import android.text.InputType;
+import android.view.inputmethod.InputMethodManager;
 import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -16,11 +18,11 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
+import android.webkit.SslErrorHandler;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
-import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -29,7 +31,10 @@ import android.widget.ProgressBar;
 import android.widget.TextView;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 
 public class MainActivity extends Activity {
 
@@ -44,6 +49,9 @@ public class MainActivity extends Activity {
     private final List<WebView> webViews = new ArrayList<>();
     private int current = -1;
     private SharedPreferences prefs;
+
+    // 记录已经由 https 降级到 http 的 host，避免死循环
+    private final Set<String> downgraded = new HashSet<>();
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -73,13 +81,12 @@ public class MainActivity extends Activity {
         urlBar.setTextSize(14);
         urlBar.setTextColor(C_TEXT);
         urlBar.setHintTextColor(0xFF9CA3AF);
-        urlBar.setHint("搜索或输入网址");
+        urlBar.setHint("搜索或输入网址，如 192.168.1.15:5666");
         urlBar.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         urlBar.setImeOptions(EditorInfo.IME_ACTION_GO);
         urlBar.setBackground(makeRound(0xFFFFFFFF, dp(16)));
         urlBar.setPadding(dp(10), dp(4), dp(10), dp(4));
         urlBar.setSelectAllOnFocus(true);
-        urlBar.setImeOptions(EditorInfo.IME_ACTION_GO);
 
         // 双击地址栏 = 全选，方便直接输入
         final GestureDetector gd = new GestureDetector(this, new GestureDetector.SimpleOnGestureListener() {
@@ -168,17 +175,61 @@ public class MainActivity extends Activity {
         s.setDisplayZoomControls(false);
         s.setLoadWithOverviewMode(true);
         s.setUseWideViewPort(true);
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         s.setUserAgentString(s.getUserAgentString().replace("; wv", ""));
 
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView v, String u) {
                 if (u != null && (u.startsWith("http://") || u.startsWith("https://"))) v.loadUrl(u);
-                return true; // 其他 scheme 直接忽略
+                return true; // 其他 scheme（baiduboxapp:// intent:// 等）直接忽略
             }
+
             @Override
             public void onPageFinished(WebView v, String u) {
                 if (v == cur()) urlBar.setText(u);
+            }
+
+            /**
+             * 局域网设备（飞牛 NAS、路由器、Docker 面板）基本都用自签证书，
+             * 默认会直接 cancel 导致白屏，这里对私有地址放行，公网地址再问一次。
+             */
+            @Override
+            public void onReceivedSslError(WebView v, final SslErrorHandler handler, SslError error) {
+                String url = error.getUrl() == null ? "" : error.getUrl();
+                if (isPrivateHost(hostOf(url))) {
+                    handler.proceed();
+                    return;
+                }
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("证书不受信任")
+                        .setMessage(url)
+                        .setPositiveButton("继续访问", new DialogInterface.OnClickListener() {
+                            public void onClick(DialogInterface d, int w) { handler.proceed(); }
+                        })
+                        .setNegativeButton("返回", new DialogInterface.OnClickListener() {
+                            public void onClick(DialogInterface d, int w) { handler.cancel(); }
+                        })
+                        .show();
+            }
+
+            /**
+             * https 打不开时自动退回 http 重试一次（每个 host 只试一次）。
+             * 飞牛这类 NAS 的 5666 端口只有 http，硬塞 https 必然握手失败。
+             */
+            @Override
+            public void onReceivedError(WebView v, int code, String desc, String failingUrl) {
+                if (v != cur() || failingUrl == null) return;
+                if (failingUrl.startsWith("https://")) {
+                    String host = hostOf(failingUrl);
+                    if (!downgraded.contains(host)) {
+                        downgraded.add(host);
+                        v.loadUrl("http://" + failingUrl.substring(8));
+                        toastShort("HTTPS 连不上，改用 HTTP 重试");
+                        return;
+                    }
+                }
+                showErrorPage(v, failingUrl, desc);
             }
         });
         web.setWebChromeClient(new WebChromeClient() {
@@ -338,17 +389,103 @@ public class MainActivity extends Activity {
 
     // ---------- 导航 ----------
 
-    private void open(String raw) {
+    /** 把用户输入整理成可加载的 URL：内网设备默认 http，公网域名默认 https。 */
+    static String normalize(String raw) {
         String u = raw == null ? "" : raw.trim();
-        if (u.isEmpty()) return;
-        if (!u.startsWith("http://") && !u.startsWith("https://")) {
-            if (u.contains(".") && !u.contains(" ")) u = "https://" + u;
-            else u = "https://www.baidu.com/s?wd=" + Uri.encode(u);
+        if (u.isEmpty()) return "";
+        String lower = u.toLowerCase(Locale.US);
+
+        if (lower.startsWith("http://") || lower.startsWith("https://")) return u;
+        // 其他 scheme（baiduboxapp://、intent://）不处理
+        if (lower.matches("^[a-z][a-z0-9+.-]*://.*")) return "";
+
+        if (u.contains(" ")) return "https://www.baidu.com/s?wd=" + Uri.encode(u);
+
+        // 带端口：内网设备几乎都是 http
+        boolean hasPort = u.matches("^[^/:]+:\\d{1,5}(/.*)?$");
+        if (hasPort) return "http://" + u;
+
+        String host = u;
+        int slash = host.indexOf('/');
+        if (slash >= 0) host = host.substring(0, slash);
+
+        if (looksLikeAddress(host)) {
+            // 内网 IP / 单机名 / 未加端口的设备：先用 http
+            if (isPrivateHost(host) || !host.contains(".")) return "http://" + u;
+            return "https://" + u;
         }
+        return "https://www.baidu.com/s?wd=" + Uri.encode(u);
+    }
+
+    private static boolean looksLikeAddress(String host) {
+        if (host == null || host.isEmpty()) return false;
+        if (host.matches("^\\d{1,3}(\\.\\d{1,3}){3}$")) return true;   // IPv4
+        return host.contains(".") && !host.endsWith(".");
+    }
+
+    /** 判断是不是局域网 / 本机地址。 */
+    static boolean isPrivateHost(String host) {
+        if (host == null) return false;
+        String h = host.toLowerCase(Locale.US);
+        if (h.startsWith("[")) return false;
+        if (h.equals("localhost") || h.endsWith(".local") || h.endsWith(".lan") || !h.contains(".")) return true;
+        String[] p = h.split("\\.");
+        if (p.length != 4) return false;
+        try {
+            int a = Integer.parseInt(p[0]);
+            int b = Integer.parseInt(p[1]);
+            if (a == 10 || a == 127) return true;
+            if (a == 192 && b == 168) return true;
+            if (a == 172 && b >= 16 && b <= 31) return true;
+            if (a == 169 && b == 254) return true;
+        } catch (NumberFormatException ignored) {
+        }
+        return false;
+    }
+
+    private static String hostOf(String url) {
+        if (url == null) return "";
+        String s = url;
+        int i = s.indexOf("://");
+        if (i >= 0) s = s.substring(i + 3);
+        int slash = s.indexOf('/');
+        if (slash >= 0) s = s.substring(0, slash);
+        int at = s.indexOf('@');
+        if (at >= 0) s = s.substring(at + 1);
+        int colon = s.indexOf(':');
+        if (colon >= 0) s = s.substring(0, colon);
+        return s;
+    }
+
+    private void showErrorPage(WebView v, String url, String desc) {
+        String host = hostOf(url);
+        String hint = isPrivateHost(host)
+                ? "这多半是局域网设备，注意端口：飞牛 NAS 是 5666（http）、5677/cockpit 之类也常见。"
+                : "检查一下网络，或者换个地址试试。";
+        String html = "<!doctype html><meta name='viewport' content='width=device-width,initial-scale=1'>"
+                + "<body style='font-family:sans-serif;padding:28px 22px;color:#111827;background:#fff'>"
+                + "<div style='font-size:19px;font-weight:700;margin-bottom:14px'>打不开这个页面</div>"
+                + "<div style='word-break:break-all;color:#374151;font-size:14px;line-height:1.7'>" + esc(url) + "</div>"
+                + "<div style='margin-top:12px;color:#6B7280;font-size:13px;line-height:1.7'>" + esc(desc == null ? "" : desc) + "</div>"
+                + "<div style='margin-top:18px;padding:12px 14px;background:#F3F4F6;border-radius:10px;font-size:13px;color:#374151;line-height:1.7'>"
+                + esc(hint) + "</div></body>";
+        v.loadDataWithBaseURL(url, html, "text/html", "utf-8", url);
+    }
+
+    private static String esc(String s) {
+        return s == null ? "" : s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+    }
+
+    private void open(String raw) {
+        String u = normalize(raw);
+        if (u.isEmpty()) return;
         WebView w = cur();
         if (w == null) { newTab(u); return; }
+        downgraded.remove(hostOf(u));
         w.loadUrl(u);
         urlBar.clearFocus();
+        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        if (imm != null) imm.hideSoftInputFromWindow(urlBar.getWindowToken(), 0);
     }
 
     @Override

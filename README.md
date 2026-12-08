@@ -52,3 +52,28 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ## License
 
 MIT
+
+## LAN / self-hosted devices (v1.2)
+
+Address-bar input is normalised in a LAN-friendly way, because most self-hosted
+boxes do not serve HTTPS on the port you actually need:
+
+| you type | loaded as |
+| --- | --- |
+| `192.168.1.15` | `http://192.168.1.15` (private IP -> http, then follow the 302 the box sends) |
+| `192.168.1.15:5666` | `http://192.168.1.15:5666` (any `host:port` -> http) |
+| `nas.local` | `http://nas.local` |
+| `github.com` | `https://github.com` |
+| `how to install apk` | Baidu search |
+
+Fixes behind this:
+
+- **Auto https -> http fallback.** If an `https://` URL fails to load, it is retried once over
+  `http://` (tracked per host, no loops). Browsers that always prepend `https://` are the reason
+  `http://ip:5666` used to be unreachable.
+- **Self-signed certificates.** `onReceivedSslError` used to cancel silently (white screen).
+  Private addresses are now accepted automatically, public ones ask first.
+- `MIXED_CONTENT_ALWAYS_ALLOW`, and the soft keyboard now hides after navigating.
+
+Known limitation: fnOS (FeiNiu) serves HTTP on 5666 and HTTPS on 5667, and port 80 has a 302 to
+5666 — so a bare IP works, but only if the browser starts with `http://`.
